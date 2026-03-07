@@ -1,0 +1,6 @@
+version: 0.1
+project_access:
+  owner: "<owner-name>"
+  collaborators:
+    - "<stakeholder-name>"
+  notes: "Document who can read/edit/share this project."
