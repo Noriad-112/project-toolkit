@@ -16,6 +16,7 @@ TARGET_SESSION_END="$TARGET_DIR/session-end"
 TARGET_CHEATSHEET="$TARGET_DIR/toolkit-cheatsheet"
 TARGET_VALUE_AUDIT="$TARGET_DIR/toolkit-value-audit"
 TARGET_NEW_PROJECT="$TARGET_DIR/new-project"
+TARGET_NEW_SEED="$TARGET_DIR/new-seed"
 TARGET_NEW_WORK="$TARGET_DIR/new-work"
 TARGET_WORK_SESSION="$TARGET_DIR/work-session"
 TARGET_AGENT="$TARGET_DIR/stakekit-agent"
@@ -76,6 +77,15 @@ elif [[ -x "$ROOT_DIR/new-project" ]]; then
   SOURCE_NEW_PROJECT="$ROOT_DIR/new-project"
 else
   echo "Error: new-project binary not found in $ROOT_DIR/bin or $ROOT_DIR" >&2
+  exit 1
+fi
+
+if [[ -x "$ROOT_DIR/bin/new-seed" ]]; then
+  SOURCE_NEW_SEED="$ROOT_DIR/bin/new-seed"
+elif [[ -x "$ROOT_DIR/new-seed" ]]; then
+  SOURCE_NEW_SEED="$ROOT_DIR/new-seed"
+else
+  echo "Error: new-seed binary not found in $ROOT_DIR/bin or $ROOT_DIR" >&2
   exit 1
 fi
 
@@ -152,6 +162,7 @@ cp "$SOURCE_SESSION_END" "$APP_DIR/session-end"
 cp "$SOURCE_CHEATSHEET" "$APP_DIR/toolkit-cheatsheet"
 cp "$SOURCE_VALUE_AUDIT" "$APP_DIR/toolkit-value-audit"
 cp "$SOURCE_NEW_PROJECT" "$APP_DIR/new-project"
+cp "$SOURCE_NEW_SEED" "$APP_DIR/new-seed"
 cp "$SOURCE_NEW_WORK" "$APP_DIR/new-work"
 cp "$SOURCE_WORK_SESSION" "$APP_DIR/work-session"
 cp "$SOURCE_AGENT" "$APP_DIR/stakekit-agent"
@@ -167,7 +178,7 @@ if [[ -d "$ROOT_DIR/templates" ]]; then
   rm -rf "$APP_DIR/templates"
   cp -R "$ROOT_DIR/templates" "$APP_DIR/templates"
 fi
-chmod +x "$APP_DIR/stakekit" "$APP_DIR/new-stakeholder" "$APP_DIR/session-end" "$APP_DIR/toolkit-cheatsheet" "$APP_DIR/toolkit-value-audit" "$APP_DIR/new-project" "$APP_DIR/new-work" "$APP_DIR/work-session" "$APP_DIR/stakekit-agent" "$APP_DIR/install-check" "$APP_DIR/cleanup-exports" "$APP_DIR/priority-list" "$APP_DIR/scripts/cleanup-old-exports.sh"
+chmod +x "$APP_DIR/stakekit" "$APP_DIR/new-stakeholder" "$APP_DIR/session-end" "$APP_DIR/toolkit-cheatsheet" "$APP_DIR/toolkit-value-audit" "$APP_DIR/new-project" "$APP_DIR/new-seed" "$APP_DIR/new-work" "$APP_DIR/work-session" "$APP_DIR/stakekit-agent" "$APP_DIR/install-check" "$APP_DIR/cleanup-exports" "$APP_DIR/priority-list" "$APP_DIR/scripts/cleanup-old-exports.sh"
 if [[ -f "$APP_DIR/pilot-testkit1.sh" ]]; then
   chmod +x "$APP_DIR/pilot-testkit1.sh"
 fi
@@ -178,6 +189,7 @@ ln -sf "$APP_DIR/session-end" "$TARGET_SESSION_END"
 ln -sf "$APP_DIR/toolkit-cheatsheet" "$TARGET_CHEATSHEET"
 ln -sf "$APP_DIR/toolkit-value-audit" "$TARGET_VALUE_AUDIT"
 ln -sf "$APP_DIR/new-project" "$TARGET_NEW_PROJECT"
+ln -sf "$APP_DIR/new-seed" "$TARGET_NEW_SEED"
 ln -sf "$APP_DIR/new-work" "$TARGET_NEW_WORK"
 ln -sf "$APP_DIR/work-session" "$TARGET_WORK_SESSION"
 ln -sf "$APP_DIR/stakekit-agent" "$TARGET_AGENT"
@@ -191,6 +203,7 @@ echo "Installed: $TARGET_SESSION_END"
 echo "Installed: $TARGET_CHEATSHEET"
 echo "Installed: $TARGET_VALUE_AUDIT"
 echo "Installed: $TARGET_NEW_PROJECT"
+echo "Installed: $TARGET_NEW_SEED"
 echo "Installed: $TARGET_NEW_WORK"
 echo "Installed: $TARGET_WORK_SESSION"
 echo "Installed: $TARGET_AGENT"
@@ -199,6 +212,8 @@ echo "Installed: $TARGET_CLEANUP_EXPORTS"
 echo "Installed: $TARGET_PRIORITY_LIST"
 echo "App files: $APP_DIR"
 echo "Workspace root ready: $WORK_ROOT"
+mkdir -p "$WORK_ROOT/_seeds"
+echo "Seed queue root ready: $WORK_ROOT/_seeds"
 
 if [[ -f "$ZPROFILE" ]]; then
   if ! grep -Fq "$PATH_LINE" "$ZPROFILE"; then

@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SEED_ROOT="${STAKEKIT_SEED_ROOT:-$HOME/work/_seeds}"
+
+usage() {
+  cat <<'USAGE'
+new-seed - Create and inspect project seeds
+
+Usage:
+  new-seed <seed-name> [options]
+  new-seed list
+  new-seed show <seed-name>
+
+Options:
+  --title <text>
+  --type <successor|idea|spinout|intake>
+  --from-project <path>
+  --profile <name>
+  --command <new-work|new-project>
+  --intent <text>
+  --success <text>
+  --first-action <text>
+USAGE
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+ensure_seed_root() {
+  mkdir -p "$SEED_ROOT"
+}
+
+slugify() {
+  printf '%s' "$*" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-{2,}/-/g'
+}
+
+seed_dir_for() {
+  local input="$1"
+  if [[ "$input" == */* || "$input" == .* || "$input" == ~* ]]; then
+    printf '%s\n' "$input"
+    return
+  fi
+  printf '%s/%s\n' "$SEED_ROOT" "$input"
+}
+
+yaml_get_scalar() {
+  local file="$1"
+  local key="$2"
+  awk -F': ' -v k="$key" '$1==k {print substr($0, length(k) + 3); exit}' "$file" 2>/dev/null || true
+}
+
+list_seeds() {
+  ensure_seed_root
+  local dir yaml title status typ
+  for dir in "$SEED_ROOT"/*; do
+    [[ -d "$dir" ]] || continue
+    yaml="$dir/seed.yaml"
+    [[ -f "$yaml" ]] || continue
+    title="$(yaml_get_scalar "$yaml" "title")"
+    status="$(yaml_get_scalar "$yaml" "status")"
+    typ="$(yaml_get_scalar "$yaml" "seed_type")"
+    printf '%-24s  %-8s  %-10s  %s\n' "$(basename "$dir")" "${status:-ready}" "${typ:-seed}" "${title:-$(basename "$dir")}"
+  done | sort
+}
+
+show_seed() {
+  local dir
+  dir="$(seed_dir_for "$1")"
+  [[ -d "$dir" ]] || die "Seed not found: $1"
+  echo "Seed: $dir"
+  echo
+  sed -n '1,120p' "$dir/seed.yaml"
+  echo
+  if [[ -f "$dir/README.md" ]]; then
+    sed -n '1,120p' "$dir/README.md"
+  fi
+}
+
+write_seed_files() {
+  local dir="$1"
+  local title="$2"
+  local seed_type="$3"
+  local from_project="$4"
+  local profile="$5"
+  local command_name="$6"
+  local intent="$7"
+  local success="$8"
+  local first_action="$9"
+  local today
+  today="$(date +%F)"
+
+  cat > "$dir/seed.yaml" <<EOF
+title: $title
+status: ready
+seed_type: $seed_type
+created_at: $(date -Iseconds)
+created_from: ${from_project:-manual}
+recommended_command: $command_name
+profile: $profile
+intent: ${intent:-TBD}
+success_signal: ${success:-TBD}
+first_action: ${first_action:-TBD}
+EOF
+
+  cat > "$dir/README.md" <<EOF
+# $title
+
+Purpose:
+${intent:-One-paragraph purpose statement for this project seed.}
+
+## Why This Exists
+
+- Seed type: $seed_type
+- Recommended command: \`$command_name\`
+- Recommended profile: \`$profile\`
+- Created from: ${from_project:-manual}
+
+## Success Signal
+
+${success:-Define what a useful first outcome looks like.}
+
+## First Action
+
+- [ ] ${first_action:-Clarify the first concrete action for this seed.}
+EOF
+
+  cat > "$dir/notes.md" <<EOF
+# Notes
+
+Date: $today
+Context: Seed created for future project opening.
+
+## Seed Intent
+
+- ${intent:-Capture framing, constraints, and any context worth carrying forward.}
+EOF
+
+  cat > "$dir/tasks.md" <<EOF
+# Tasks
+
+## Seed Backlog
+- [ ] ${first_action:-Clarify the first concrete action for this seed.}
+EOF
+
+  cat > "$dir/decisions.md" <<EOF
+# Decisions
+
+## $today - Seed Created
+Context: This work is not an active project yet and should stay in the seed queue until opened.
+Decision: Store the next-project starter context as a project seed in \`~/work/_seeds\`.
+Reason: Reduce reliance on operator memory and keep not-yet-opened work separate from active projects.
+Impact: \`new-work\` and \`new-project\` can consume this seed later.
+EOF
+}
+
+create_seed() {
+  local raw_name="$1"
+  local title="${2:-}"
+  local seed_type="${3:-successor}"
+  local from_project="${4:-}"
+  local profile="${5:-manager}"
+  local command_name="${6:-new-work}"
+  local intent="${7:-}"
+  local success="${8:-}"
+  local first_action="${9:-}"
+  local slug dir
+
+  slug="$(slugify "$raw_name")"
+  [[ -n "$slug" ]] || die "Seed name cannot be empty"
+  dir="$SEED_ROOT/$slug"
+  [[ ! -e "$dir" ]] || die "Seed already exists: $dir"
+
+  if [[ -t 0 ]]; then
+    [[ -n "$title" ]] || read -r -p "Seed title [$raw_name]: " title
+    title="${title:-$raw_name}"
+    read -r -p "Seed type [successor]: " seed_type_in
+    seed_type="${seed_type_in:-$seed_type}"
+    [[ -n "$from_project" ]] || read -r -p "Created from project (optional): " from_project
+    read -r -p "Recommended command [new-work]: " command_in
+    command_name="${command_in:-$command_name}"
+    read -r -p "Profile [manager]: " profile_in
+    profile="${profile_in:-$profile}"
+    [[ -n "$intent" ]] || read -r -p "Intent / purpose: " intent
+    [[ -n "$success" ]] || read -r -p "Success signal: " success
+    [[ -n "$first_action" ]] || read -r -p "First action: " first_action
+  fi
+
+  case "$seed_type" in
+    successor|idea|spinout|intake) ;;
+    *) die "Seed type must be one of: successor, idea, spinout, intake" ;;
+  esac
+  case "$command_name" in
+    new-work|new-project) ;;
+    *) die "Recommended command must be new-work or new-project" ;;
+  esac
+
+  mkdir -p "$dir"
+  write_seed_files "$dir" "${title:-$raw_name}" "$seed_type" "$from_project" "$profile" "$command_name" "$intent" "$success" "$first_action"
+  echo "Created seed: $dir"
+}
+
+main() {
+  ensure_seed_root
+
+  local title=""
+  local seed_type="successor"
+  local from_project=""
+  local profile="manager"
+  local command_name="new-work"
+  local intent=""
+  local success=""
+  local first_action=""
+
+  local cmd="${1:-}"
+  case "$cmd" in
+    list)
+      list_seeds
+      return
+      ;;
+    show)
+      shift || true
+      [[ $# -ge 1 ]] || die "show requires <seed-name>"
+      show_seed "$1"
+      return
+      ;;
+    -h|--help|"")
+      usage
+      return
+      ;;
+  esac
+
+  local raw_name="$1"
+  shift || true
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --title) shift; title="${1:-}";;
+      --type) shift; seed_type="${1:-}";;
+      --from-project) shift; from_project="${1:-}";;
+      --profile) shift; profile="${1:-}";;
+      --command) shift; command_name="${1:-}";;
+      --intent) shift; intent="${1:-}";;
+      --success) shift; success="${1:-}";;
+      --first-action) shift; first_action="${1:-}";;
+      *) die "Unknown argument: $1" ;;
+    esac
+    shift || true
+  done
+
+  create_seed "$raw_name" "$title" "$seed_type" "$from_project" "$profile" "$command_name" "$intent" "$success" "$first_action"
+}
+
+main "$@"

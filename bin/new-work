@@ -45,6 +45,18 @@ run_intake_only() {
   return 1
 }
 
+run_seed_list() {
+  if [[ -x "$SCRIPT_DIR/new-project" ]]; then
+    "$SCRIPT_DIR/new-project" --seed-queue
+    return 0
+  fi
+  if command -v new-project >/dev/null 2>&1; then
+    new-project --seed-queue
+    return 0
+  fi
+  return 1
+}
+
 build_prompt_with_intake() {
   local dir="$1"
   local base_prompt="$2"
@@ -75,9 +87,92 @@ extract_created_dir() {
   grep '^Created: ' "$file" | sed 's/^Created: //' | tail -n1 || true
 }
 
+# Seed-first interactive mode for low cognitive load.
+run_interactive_menu() {
+  local has_seeds=0
+  if run_seed_list 2>/dev/null | grep -q '^ '; then
+    has_seeds=1
+  fi
+
+  echo "New Work"
+  echo "  1) Start blank project"
+  if [[ "$has_seeds" -eq 1 ]]; then
+    echo "  2) Start from saved seed"
+    echo "  3) Review seed queue"
+  else
+    echo "  2) Review seed queue"
+  fi
+  echo "  q) Quit"
+  echo
+
+  local choice=""
+  read -r -p "Choose option: " choice
+  case "$choice" in
+    1)
+      if [[ -x "$FRAMEWORK_NEW_WORK" ]]; then
+        tmp_out="$(mktemp)"
+        "$FRAMEWORK_NEW_WORK" --no-launch | tee "$tmp_out"
+        created_dir="$(extract_created_dir "$tmp_out")"
+        rm -f "$tmp_out"
+
+        if [[ -n "$created_dir" && -d "$created_dir" && -t 0 ]]; then
+          run_intake_only "$created_dir" || true
+          read -r -p "Open assistant now? [Y/n]: " yn
+          case "${yn:-Y}" in
+            y|Y|yes|YES)
+              if [[ -x "$SCRIPT_DIR/stakekit-agent" ]] || command -v stakekit-agent >/dev/null 2>&1; then
+                if [[ -f "$INTAKE_PROMPT_FILE" ]]; then
+                  prompt_text="$(cat "$INTAKE_PROMPT_FILE")"
+                else
+                  prompt_text="Start by asking the minimum critical intake questions for this new work project. Then propose and apply minimal updates to README.md, notes.md, tasks.md, and decisions.md inside this folder only."
+                fi
+                full_prompt="$(build_prompt_with_intake "$created_dir" "$prompt_text")"
+                if [[ -x "$SCRIPT_DIR/stakekit-agent" ]]; then
+                  exec "$SCRIPT_DIR/stakekit-agent" open "$created_dir" "$full_prompt"
+                fi
+                exec stakekit-agent open "$created_dir" "$full_prompt"
+              fi
+              echo "No supported assistant launcher found; run manually when available."
+              ;;
+            *)
+              ;;
+          esac
+        fi
+        exit 0
+      fi
+      run_new_project
+      ;;
+    2)
+      if [[ "$has_seeds" -eq 1 ]]; then
+        if [[ -x "$SCRIPT_DIR/new-project" ]]; then
+          NEW_PROJECT_SKIP_ASSISTANT=1 exec "$SCRIPT_DIR/new-project" --from-seed
+        fi
+        NEW_PROJECT_SKIP_ASSISTANT=1 exec new-project --from-seed
+      fi
+      run_seed_list || true
+      ;;
+    3)
+      [[ "$has_seeds" -eq 1 ]] || { echo "Invalid choice: $choice" >&2; exit 1; }
+      run_seed_list || true
+      ;;
+    q|Q)
+      exit 0
+      ;;
+    *)
+      echo "Invalid choice: $choice" >&2
+      exit 1
+      ;;
+  esac
+}
+
 # Positional target mode: new-work <prjct name|path>
 if [[ $# -gt 0 && "${1#-}" == "$1" ]]; then
   run_new_project "$@"
+fi
+
+if [[ "${1:-}" == "--from-seed" ]]; then
+  shift || true
+  run_new_project --from-seed "$@"
 fi
 
 # No-arg / flag mode: prefer framework capture flow.
@@ -85,6 +180,10 @@ if [[ -x "$FRAMEWORK_NEW_WORK" ]]; then
   # Preserve explicit framework behavior if user passed a launch mode flag.
   if contains_arg "--codex" "$@" || contains_arg "--launch-codex" "$@"; then
     exec "$FRAMEWORK_NEW_WORK" "$@"
+  fi
+
+  if [[ $# -eq 0 && -t 0 ]]; then
+    run_interactive_menu
   fi
 
   tmp_out="$(mktemp)"

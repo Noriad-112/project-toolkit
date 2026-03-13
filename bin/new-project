@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRAMEWORK_NEW_WORK="$HOME/tools/scripts/new_work_project.sh"
 INTAKE_FILE_NAME="project-intake.md"
+SEED_ROOT="${STAKEKIT_SEED_ROOT:-$HOME/work/_seeds}"
 
 stakekit_cmd() {
   if [[ -x "$SCRIPT_DIR/stakekit" ]]; then
@@ -17,6 +18,117 @@ stakekit_cmd() {
   echo "$SCRIPT_DIR/stakekit"
 }
 
+ensure_seed_root() {
+  mkdir -p "$SEED_ROOT"
+}
+
+slugify() {
+  printf '%s' "$*" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-{2,}/-/g'
+}
+
+yaml_get_scalar() {
+  local file="$1"
+  local key="$2"
+  awk -F': ' -v k="$key" '$1==k {print substr($0, length(k) + 3); exit}' "$file" 2>/dev/null || true
+}
+
+yaml_set_scalar() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  local tmp
+  tmp="$(mktemp "$(dirname "$file")/.seed-tmp.XXXXXX")"
+  awk -v k="$key" -v v="$value" '
+    BEGIN { done=0 }
+    $0 ~ ("^" k ":") {
+      print k ": " v
+      done=1
+      next
+    }
+    { print }
+    END {
+      if (!done) {
+        print k ": " v
+      }
+    }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+
+seed_dir_for() {
+  local input="$1"
+  if [[ "$input" == */* || "$input" == .* || "$input" == ~* ]]; then
+    printf '%s\n' "$input"
+    return
+  fi
+  printf '%s/%s\n' "$SEED_ROOT" "$input"
+}
+
+list_ready_seed_rows() {
+  ensure_seed_root
+  local dir yaml status title typ profile
+  for dir in "$SEED_ROOT"/*; do
+    [[ -d "$dir" ]] || continue
+    yaml="$dir/seed.yaml"
+    [[ -f "$yaml" ]] || continue
+    status="$(yaml_get_scalar "$yaml" "status")"
+    [[ -n "$status" ]] || status="ready"
+    [[ "$status" == "ready" ]] || continue
+    title="$(yaml_get_scalar "$yaml" "title")"
+    typ="$(yaml_get_scalar "$yaml" "seed_type")"
+    profile="$(yaml_get_scalar "$yaml" "profile")"
+    printf '%s|%s|%s|%s\n' "$dir" "${title:-$(basename "$dir")}" "${typ:-seed}" "${profile:-manager}"
+  done | sort
+}
+
+print_ready_seed_queue() {
+  local rows=()
+  local row
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    rows+=("$row")
+  done < <(list_ready_seed_rows)
+
+  if [[ "${#rows[@]}" -eq 0 ]]; then
+    echo "Seed queue is empty."
+    echo "Create one with: new-seed <seed-name>"
+    return
+  fi
+
+  echo "Ready seed queue:"
+  local i=1 dir title typ profile
+  for row in "${rows[@]}"; do
+    IFS='|' read -r dir title typ profile <<< "$row"
+    printf ' %2d) %-24s  %-10s  profile=%s\n' "$i" "$title" "$typ" "$profile"
+    printf '     %s\n' "$dir"
+    i=$((i + 1))
+  done
+}
+
+pick_ready_seed_dir() {
+  local rows=()
+  local row
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    rows+=("$row")
+  done < <(list_ready_seed_rows)
+
+  [[ "${#rows[@]}" -gt 0 ]] || return 1
+
+  print_ready_seed_queue
+  local picked=""
+  read -r -p "Pick seed number: " picked
+  if ! [[ "$picked" =~ ^[0-9]+$ ]] || [[ "$picked" -lt 1 ]] || [[ "$picked" -gt "${#rows[@]}" ]]; then
+    die "Invalid seed selection: $picked"
+  fi
+  printf '%s\n' "${rows[$((picked - 1))]}" | cut -d'|' -f1
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
 resolve_target() {
   local input="$1"
   if [[ "$input" == */* || "$input" == .* || "$input" == ~* ]]; then
@@ -28,9 +140,10 @@ resolve_target() {
 
 run_init() {
   local target="$1"
+  local profile="${2:-manager}"
   local cmd
   cmd="$(stakekit_cmd)"
-  "$cmd" init --profile manager "$target"
+  "$cmd" init --profile "$profile" "$target"
 }
 
 intake_file_path() {
@@ -130,7 +243,7 @@ EOF
   printf '%s\n' "$base_prompt"
 }
 
-launch_codex_for_project() {
+launch_assistant_for_project() {
   local dir="$1"
   local base_prompt="$2"
   local agent_cmd=""
@@ -144,12 +257,6 @@ launch_codex_for_project() {
   local full_prompt=""
   full_prompt="$(build_prompt_with_intake "$dir" "$base_prompt")"
   exec "$agent_cmd" open "$dir" "$full_prompt"
-}
-
-launch_assistant_for_project() {
-  local dir="$1"
-  local base_prompt="$2"
-  launch_codex_for_project "$dir" "$base_prompt"
 }
 
 write_urgency_file() {
@@ -182,36 +289,143 @@ prompt_start_urgency() {
   write_urgency_file "$dir" "$urgency" "$reason"
 }
 
-# Positional project target mode:
-# - new-project <prjct name|path>
-# - new-work <prjct name|path> (via NEW_PROJECT_SKIP_CODEX)
-if [[ "${1:-}" == "--intake-only" ]]; then
-  [[ $# -ge 2 ]] || { echo "Usage: new-project --intake-only <project-dir>" >&2; exit 1; }
-  capture_project_intake "$2"
-  exit 0
-fi
+copy_seed_file_if_present() {
+  local src="$1"
+  local dst="$2"
+  [[ -f "$src" ]] || return 0
+  cp "$src" "$dst"
+}
 
-if [[ $# -gt 0 && "${1#-}" == "$1" ]]; then
-  target="$(resolve_target "$1")"
-  run_init "$target"
-  capture_project_intake "$target"
-  prompt_start_urgency "$target"
-  if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" == "1" ]]; then
-    exit 0
-  fi
-  launch_assistant_for_project "$target" "Orient this new project and propose the first 3 concrete actions."
-  echo "Project created at: $target"
-  echo "No supported assistant launched; run work-session \"$target\" to continue."
-  exit 0
-fi
+mark_seed_used() {
+  local seed_dir="$1"
+  local project_dir="$2"
+  local yaml="$seed_dir/seed.yaml"
+  [[ -f "$yaml" ]] || return 0
+  yaml_set_scalar "$yaml" "status" "used"
+  yaml_set_scalar "$yaml" "used_at" "$(date -Iseconds)"
+  yaml_set_scalar "$yaml" "project_path" "$project_dir"
+}
 
-if [[ -x "$FRAMEWORK_NEW_WORK" ]]; then
-  # Mirror framework's new-work flow, then apply toolkit-specific urgency/codex behavior.
-  if [[ "${NEW_PROJECT_SKIP_CODEX:-0}" == "1" ]]; then
-    :
+default_target_for_seed() {
+  local seed_dir="$1"
+  local yaml="$seed_dir/seed.yaml"
+  local title slug
+  title="$(yaml_get_scalar "$yaml" "title")"
+  slug="$(slugify "${title:-$(basename "$seed_dir")}")"
+  [[ -n "$slug" ]] || slug="$(basename "$seed_dir")"
+  printf '%s/%s\n' "$HOME/work" "$slug"
+}
+
+apply_seed_to_project() {
+  local seed_dir="$1"
+  local target="$2"
+  mkdir -p "$target/artifacts"
+  copy_seed_file_if_present "$seed_dir/README.md" "$target/README.md"
+  copy_seed_file_if_present "$seed_dir/notes.md" "$target/notes.md"
+  copy_seed_file_if_present "$seed_dir/tasks.md" "$target/tasks.md"
+  copy_seed_file_if_present "$seed_dir/decisions.md" "$target/decisions.md"
+  copy_seed_file_if_present "$seed_dir/seed.yaml" "$target/artifacts/project-seed.yaml"
+  printf '%s\n' "$seed_dir" > "$target/.stakekit-seed"
+}
+
+create_from_seed() {
+  local seed_input="${1:-}"
+  local target_input="${2:-}"
+  local seed_dir="$seed_input"
+
+  if [[ -z "$seed_dir" ]]; then
+    seed_dir="$(pick_ready_seed_dir)" || die "No ready seeds available. Create one with: new-seed <seed-name>"
   else
-    :
+    seed_dir="$(seed_dir_for "$seed_input")"
   fi
+
+  [[ -d "$seed_dir" ]] || die "Seed directory not found: $seed_dir"
+  [[ -f "$seed_dir/seed.yaml" ]] || die "seed.yaml missing in: $seed_dir"
+
+  local profile target
+  profile="$(yaml_get_scalar "$seed_dir/seed.yaml" "profile")"
+  [[ -n "$profile" ]] || profile="manager"
+
+  if [[ -n "$target_input" ]]; then
+    target="$(resolve_target "$target_input")"
+  else
+    target="$(default_target_for_seed "$seed_dir")"
+    if [[ -t 0 ]]; then
+      read -r -p "Project target [$target]: " target_in
+      target="${target_in:-$target}"
+      target="$(resolve_target "$target")"
+    fi
+  fi
+
+  run_init "$target" "$profile"
+  apply_seed_to_project "$seed_dir" "$target"
+  prompt_start_urgency "$target"
+  mark_seed_used "$seed_dir" "$target"
+
+  if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" == "1" ]]; then
+    echo "Project created from seed at: $target"
+    return
+  fi
+
+  launch_assistant_for_project "$target" "Orient this seeded project, reconcile the seed context, and propose the first 3 concrete actions."
+  echo "Project created from seed at: $target"
+  echo "No supported assistant launched; run work-session \"$target\" to continue."
+}
+
+interactive_create_menu() {
+  local has_seeds=0
+  if list_ready_seed_rows | grep -q .; then
+    has_seeds=1
+  fi
+
+  echo "New Project"
+  echo "  1) Start blank project"
+  if [[ "$has_seeds" -eq 1 ]]; then
+    echo "  2) Start from saved seed"
+    echo "  3) Review seed queue"
+  else
+    echo "  2) Review seed queue"
+  fi
+  echo "  q) Quit"
+  echo
+
+  local choice=""
+  read -r -p "Choose option: " choice
+  case "$choice" in
+    1)
+      read -r -p "Project name: " project_name
+      [[ -n "${project_name:-}" ]] || die "Project name is required"
+      target="$(resolve_target "$project_name")"
+      run_init "$target"
+      capture_project_intake "$target"
+      prompt_start_urgency "$target"
+      if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" != "1" ]]; then
+        launch_assistant_for_project "$target" "Orient this new project and propose the first 3 concrete actions."
+      fi
+      echo "Project created at: $target"
+      ;;
+    2)
+      if [[ "$has_seeds" -eq 1 ]]; then
+        create_from_seed
+      else
+        print_ready_seed_queue
+      fi
+      ;;
+    3)
+      [[ "$has_seeds" -eq 1 ]] || die "Invalid choice: $choice"
+      print_ready_seed_queue
+      ;;
+    q|Q)
+      exit 0
+      ;;
+    *)
+      die "Invalid choice: $choice"
+      ;;
+  esac
+}
+
+framework_new_work_flow() {
+  local tmp_out created_dir prompt_file prompt_text
   tmp_out="$(mktemp)"
   "$FRAMEWORK_NEW_WORK" --no-launch "$@" | tee "$tmp_out"
   if command -v rg >/dev/null 2>&1; then
@@ -220,11 +434,11 @@ if [[ -x "$FRAMEWORK_NEW_WORK" ]]; then
     created_dir="$(grep '^Created: ' "$tmp_out" | sed 's/^Created: //' | tail -n1 || true)"
   fi
   rm -f "$tmp_out"
-  [[ -n "$created_dir" && -d "$created_dir" ]] || { echo "Could not detect created project directory." >&2; exit 1; }
+  [[ -n "$created_dir" && -d "$created_dir" ]] || die "Could not detect created project directory."
   capture_project_intake "$created_dir"
   prompt_start_urgency "$created_dir"
   if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" == "1" ]]; then
-    exit 0
+    return
   fi
   if command -v stakekit-agent >/dev/null 2>&1 || [[ -x "$SCRIPT_DIR/stakekit-agent" ]]; then
     prompt_file="$HOME/tools/templates/new-work-intake-prompt.md"
@@ -236,26 +450,49 @@ if [[ -x "$FRAMEWORK_NEW_WORK" ]]; then
     launch_assistant_for_project "$created_dir" "$prompt_text"
   fi
   echo "No supported assistant launched; project created at: $created_dir"
-  exit 0
-fi
+}
 
-# Toolkit fallback when framework helper is unavailable.
-if [[ $# -gt 0 ]]; then
-  target="$(resolve_target "$1")"
-else
-  [[ -t 0 ]] || { echo "Usage: new-project <prjct name|path>" >&2; exit 1; }
-  read -r -p "Project name (example: testkit-1): " project_name
-  [[ -n "${project_name:-}" ]] || { echo "Project name is required."; exit 1; }
-  target="$HOME/work/$project_name"
-fi
+main() {
+  ensure_seed_root
 
-run_init "$target"
-capture_project_intake "$target"
-prompt_start_urgency "$target"
+  if [[ "${1:-}" == "--intake-only" ]]; then
+    [[ $# -ge 2 ]] || die "Usage: new-project --intake-only <project-dir>"
+    capture_project_intake "$2"
+    exit 0
+  fi
 
-if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" != "1" ]]; then
-  launch_assistant_for_project "$target" "Orient this new project and propose the first 3 concrete actions."
-fi
+  if [[ "${1:-}" == "--seed-queue" ]]; then
+    print_ready_seed_queue
+    exit 0
+  fi
 
-echo "Project created at: $target"
-echo "No supported assistant launched; run work-session \"$target\" to continue."
+  if [[ "${1:-}" == "--from-seed" ]]; then
+    shift || true
+    create_from_seed "${1:-}" "${2:-}"
+    exit 0
+  fi
+
+  if [[ $# -gt 0 && "${1#-}" == "$1" ]]; then
+    target="$(resolve_target "$1")"
+    run_init "$target"
+    capture_project_intake "$target"
+    prompt_start_urgency "$target"
+    if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" == "1" ]]; then
+      exit 0
+    fi
+    launch_assistant_for_project "$target" "Orient this new project and propose the first 3 concrete actions."
+    echo "Project created at: $target"
+    echo "No supported assistant launched; run work-session \"$target\" to continue."
+    exit 0
+  fi
+
+  if [[ -x "$FRAMEWORK_NEW_WORK" && "${USE_FRAMEWORK_NEW_WORK:-0}" == "1" ]]; then
+    framework_new_work_flow "$@"
+    exit 0
+  fi
+
+  [[ -t 0 ]] || die "Usage: new-project <prjct name|path>"
+  interactive_create_menu
+}
+
+main "$@"
