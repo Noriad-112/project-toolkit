@@ -1,8 +1,83 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+resolve_script_path() {
+  local src="${BASH_SOURCE[0]}"
+  while [[ -L "$src" ]]; do
+    local dir
+    dir="$(cd "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" == /* ]] || src="$dir/$src"
+  done
+  local dir
+  dir="$(cd "$(dirname "$src")" && pwd)"
+  printf '%s/%s\n' "$dir" "$(basename "$src")"
+}
+
+list_dir_basenames() {
+  local dir="$1"
+  [[ -d "$dir" ]] || return 0
+  local entry
+  for entry in "$dir"/*; do
+    [[ -d "$entry" ]] || continue
+    basename "$entry"
+  done | sort
+}
+
+recent_markdown_updates() {
+  local dir="$1"
+  local now cutoff
+  now="$(date +%s)"
+  cutoff=$(( now - 86400 ))
+  local files=()
+  local file
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      */artifacts/*) continue ;;
+    esac
+    files+=("$file")
+  done < <(find "$dir" -maxdepth 2 -type f -name '*.md' -print0 2>/dev/null)
+
+  if [[ "${#files[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  local stat_cmd=()
+  if stat -c '%Y' "$dir" >/dev/null 2>&1; then
+    stat_cmd=(stat -c '%Y|%y|%n')
+  else
+    stat_cmd=(stat -f '%m|%Sm|%N' -t '%Y-%m-%d %H:%M')
+  fi
+
+  local lines=()
+  local info epoch pretty path
+  for file in "${files[@]}"; do
+    info="$("${stat_cmd[@]}" "$file" 2>/dev/null)" || continue
+    epoch="${info%%|*}"
+    [[ "$epoch" =~ ^[0-9]+$ ]] || continue
+    (( epoch >= cutoff )) || continue
+    pretty="${info#*|}"
+    path="${pretty##*|}"
+    pretty="${pretty%|*}"
+    lines+=("$epoch|$pretty|$path")
+  done
+
+  if [[ "${#lines[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  printf '%s\n' "${lines[@]}" | sort -t '|' -k1,1nr | head -n 12 | while IFS='|' read -r _ pretty path; do
+    printf '%s %s\n' "$pretty" "$path"
+  done
+}
+
+SCRIPT_PATH="$(resolve_script_path)"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+if [[ -d "$SCRIPT_DIR/templates" ]]; then
+  ROOT_DIR="$SCRIPT_DIR"
+else
+  ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
 BASE_TEMPLATE_DIR="$ROOT_DIR/templates/base-project"
 PROFILES_DIR="$ROOT_DIR/templates/profiles"
 
@@ -18,10 +93,16 @@ Usage:
   stakekit orient [project-dir]
   stakekit task [project-dir]
   stakekit status [project-dir]
+  stakekit prompt [project-dir] [phrase...]
   stakekit run [project-dir] <script-name> [args...]
   stakekit review [project-dir] show
   stakekit review [project-dir] add <unclear|unsafe|missing|idea> <message>
+  stakekit session-end [project-dir]
+  stakekit priority-list [base-dir]
+  stakekit cheatsheet [project-dir]
+  stakekit value-audit [project-dir]
   stakekit doctor
+  stakekit doctor --install-check
   stakekit export [project-dir]
   stakekit help
 USAGE
@@ -59,7 +140,7 @@ profile_path() {
 list_profiles() {
   echo "base"
   if [[ -d "$PROFILES_DIR" ]]; then
-    find "$PROFILES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+    list_dir_basenames "$PROFILES_DIR"
   fi
 }
 
@@ -141,7 +222,7 @@ cmd_orient() {
   local dir
   dir="$(resolve_project_dir "${1:-.}")"
   echo "Orientation order for: $dir"
-  for f in README.md NOW.md tasks.md decisions.md notes.md; do
+  for f in README.md NOW.md tasks.md decisions.md notes.md COMMAND_PHRASES.md DAILY_VALUE_AUDIT.md; do
     if [[ -f "$dir/$f" ]]; then
       echo "- $f"
     fi
@@ -328,6 +409,8 @@ MENU
         ;;
       7|q|quit|exit)
         echo "Exiting app."
+        echo "Tip: run session-end $dir"
+        echo "Tip: run toolkit-cheatsheet $dir (first week only)"
         return
         ;;
       *)
@@ -337,7 +420,238 @@ MENU
   done
 }
 
+normalize_phrase() {
+  local raw="$*"
+  echo "$raw" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g'
+}
+
+print_prompt_help() {
+  cat <<'TXT'
+Prompt phrases:
+- start day
+- show tasks
+- status
+- add feedback
+- end session
+- cheat sheet
+- help
+- quit
+TXT
+}
+
+run_phrase() {
+  local dir="$1"
+  shift
+  local phrase
+  phrase="$(normalize_phrase "$*")"
+
+  case "$phrase" in
+    "start day"|"orient"|"orientation")
+      cmd_orient "$dir"
+      ;;
+    "show tasks"|"tasks"|"see tasks")
+      cmd_task "$dir"
+      ;;
+    "status"|"project status")
+      cmd_status "$dir"
+      ;;
+    "add feedback"|"feedback")
+      local fb_type=""
+      local fb_msg=""
+      if [[ -t 0 ]]; then
+        read -r -p "Feedback type [unclear|unsafe|missing|idea]: " fb_type
+        read -r -p "Feedback message: " fb_msg
+        [[ -n "${fb_msg:-}" ]] || { echo "No feedback added."; return; }
+        cmd_review "$dir" add "$fb_type" "$fb_msg"
+      else
+        echo "Add feedback requires interactive input."
+      fi
+      ;;
+    "end session")
+      cmd_session_end "$dir"
+      if [[ -t 0 ]]; then
+        read -r -p "Create export now? [y/N]: " yn
+        case "${yn:-n}" in
+          y|Y|yes|YES)
+            cmd_export "$dir"
+            ;;
+          *)
+            ;;
+        esac
+      fi
+      ;;
+    "cheat sheet"|"cheatsheet"|"toolkit cheatsheet")
+      cmd_cheatsheet "$dir"
+      ;;
+    "help")
+      print_prompt_help
+      ;;
+    "quit"|"exit")
+      return 10
+      ;;
+    *)
+      echo "Unknown phrase: $phrase"
+      echo "Type 'help' to see supported phrases."
+      return 2
+      ;;
+  esac
+}
+
+cmd_prompt() {
+  local dir="."
+  if [[ $# -gt 0 && -d "$1" ]]; then
+    dir="$1"
+    shift
+  fi
+  dir="$(resolve_project_dir "$dir")"
+
+  if [[ $# -gt 0 ]]; then
+    run_phrase "$dir" "$@"
+    return
+  fi
+
+  echo "Stakekit Prompt"
+  echo "Project: $dir"
+  echo "Type 'help' for phrase list."
+  while true; do
+    local input=""
+    read -r -p "> " input || break
+    [[ -n "${input:-}" ]] || continue
+    if run_phrase "$dir" "$input"; then
+      continue
+    fi
+    local rc=$?
+    if [[ "$rc" -eq 10 ]]; then
+      break
+    fi
+  done
+}
+
 cmd_doctor() {
+  if [[ "${1:-}" == "--install-check" ]]; then
+    local fail=0
+    local app_dir="$HOME/.local/share/stakekit"
+
+    if command -v stakekit >/dev/null 2>&1; then
+      echo "PASS: stakekit command found"
+    else
+      echo "FAIL: stakekit command not found"
+      fail=1
+    fi
+
+    if command -v new-stakeholder >/dev/null 2>&1; then
+      echo "PASS: new-stakeholder command found"
+    else
+      echo "FAIL: new-stakeholder command not found"
+      fail=1
+    fi
+
+    if command -v session-end >/dev/null 2>&1; then
+      echo "PASS: session-end command found"
+    else
+      echo "FAIL: session-end command not found"
+      fail=1
+    fi
+
+    if command -v toolkit-cheatsheet >/dev/null 2>&1; then
+      echo "PASS: toolkit-cheatsheet command found"
+    else
+      echo "FAIL: toolkit-cheatsheet command not found"
+      fail=1
+    fi
+
+    if command -v toolkit-value-audit >/dev/null 2>&1; then
+      echo "PASS: toolkit-value-audit command found"
+    else
+      echo "FAIL: toolkit-value-audit command not found"
+      fail=1
+    fi
+
+    if command -v new-project >/dev/null 2>&1; then
+      echo "PASS: new-project command found"
+    else
+      echo "FAIL: new-project command not found"
+      fail=1
+    fi
+
+    if command -v new-work >/dev/null 2>&1; then
+      echo "PASS: new-work command found"
+    else
+      echo "FAIL: new-work command not found"
+      fail=1
+    fi
+
+    if command -v work-session >/dev/null 2>&1; then
+      echo "PASS: work-session command found"
+    else
+      echo "FAIL: work-session command not found"
+      fail=1
+    fi
+
+    if command -v install-check >/dev/null 2>&1; then
+      echo "PASS: install-check command found"
+    else
+      echo "FAIL: install-check command not found"
+      fail=1
+    fi
+
+    if command -v cleanup-exports >/dev/null 2>&1; then
+      echo "PASS: cleanup-exports command found"
+    else
+      echo "FAIL: cleanup-exports command not found"
+      fail=1
+    fi
+
+    if command -v priority-list >/dev/null 2>&1; then
+      echo "PASS: priority-list command found"
+    else
+      echo "FAIL: priority-list command not found"
+      fail=1
+    fi
+
+    if [[ -x "$app_dir/stakekit" ]]; then
+      echo "PASS: installed binary exists ($app_dir/stakekit)"
+    else
+      echo "FAIL: installed binary missing ($app_dir/stakekit)"
+      fail=1
+    fi
+
+    if [[ -d "$app_dir/templates/base-project" ]]; then
+      echo "PASS: templates present"
+    else
+      echo "FAIL: templates missing in $app_dir/templates"
+      fail=1
+    fi
+
+    if [[ -x "$app_dir/session-end" && -x "$app_dir/toolkit-cheatsheet" && -x "$app_dir/toolkit-value-audit" && -x "$app_dir/new-project" && -x "$app_dir/new-work" && -x "$app_dir/work-session" && -x "$app_dir/install-check" && -x "$app_dir/cleanup-exports" && -x "$app_dir/priority-list" && -x "$app_dir/scripts/cleanup-old-exports.sh" ]]; then
+      echo "PASS: alias binaries present"
+    else
+      echo "FAIL: alias binaries missing in $app_dir"
+      fail=1
+    fi
+
+    if stakekit help >/dev/null 2>&1; then
+      echo "PASS: stakekit command executes"
+    else
+      echo "FAIL: stakekit command does not execute"
+      fail=1
+    fi
+
+    if new-stakeholder help >/dev/null 2>&1; then
+      echo "PASS: new-stakeholder command executes"
+    else
+      echo "FAIL: new-stakeholder command does not execute"
+      fail=1
+    fi
+
+    if [[ "$fail" -eq 0 ]]; then
+      echo "INSTALL CHECK: PASS"
+      return
+    fi
+    echo "INSTALL CHECK: FAIL"
+    return 1
+  fi
+
   echo "Stakekit doctor"
   require_cmd bash
   echo "[ok] bash: $(bash --version | head -n1)"
@@ -366,6 +680,377 @@ cmd_export() {
   echo "Created export: $out"
 }
 
+urgency_file_path() {
+  local dir="$1"
+  echo "$dir/.stakekit-urgency"
+}
+
+read_urgency_value() {
+  local file="$1"
+  awk -F= '$1=="urgency" {print $2; exit}' "$file" 2>/dev/null || true
+}
+
+read_urgency_updated() {
+  local file="$1"
+  awk -F= '$1=="updated_at" {print $2; exit}' "$file" 2>/dev/null || true
+}
+
+read_urgency_reason() {
+  local file="$1"
+  awk -F= '$1=="reason" {sub(/^reason=/,""); print; exit}' "$file" 2>/dev/null || true
+}
+
+write_urgency_file() {
+  local file="$1"
+  local urgency="$2"
+  local reason="${3:-}"
+  {
+    echo "urgency=$urgency"
+    echo "updated_at=$(date -Iseconds)"
+    echo "reason=$reason"
+  } > "$file"
+}
+
+cmd_priority_list() {
+  local base="${1:-$HOME/work}"
+  [[ -d "$base" ]] || die "Base directory does not exist: $base"
+
+  local use_color=0
+  if [[ -t 1 || "${FORCE_COLOR:-0}" == "1" ]]; then
+    use_color=1
+  fi
+  local c_reset="" c_red="" c_yellow="" c_green="" c_blue="" c_dim=""
+  if [[ "$use_color" -eq 1 ]]; then
+    c_reset=$'\033[0m'
+    c_red=$'\033[31m'
+    c_yellow=$'\033[33m'
+    c_green=$'\033[32m'
+    c_blue=$'\033[34m'
+    c_dim=$'\033[2m'
+  fi
+
+  urgency_badge() {
+    local urg="$1"
+    case "$urg" in
+      1) printf '%sP1%s' "$c_red" "$c_reset" ;;
+      2) printf '%sP2%s' "$c_yellow" "$c_reset" ;;
+      3) printf '%sP3%s' "$c_green" "$c_reset" ;;
+      4) printf '%sP4%s' "$c_blue" "$c_reset" ;;
+      5) printf '%sP5%s' "$c_dim" "$c_reset" ;;
+      *) printf 'P?' ;;
+    esac
+  }
+
+  local tmp
+  tmp="$(mktemp)"
+  local found=0
+  local file
+  while IFS= read -r file; do
+    found=1
+    local dir urg updated reason name
+    dir="$(dirname "$file")"
+    name="$(basename "$dir")"
+    urg="$(read_urgency_value "$file")"
+    updated="$(read_urgency_updated "$file")"
+    reason="$(read_urgency_reason "$file" | tr '\t' ' ')"
+    [[ -n "$urg" ]] || urg="9"
+    [[ -n "$updated" ]] || updated="-"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$urg" "$updated" "$name" "$dir" "$reason" >> "$tmp"
+  done < <(find "$base" -maxdepth 3 -type f -name '.stakekit-urgency' 2>/dev/null | sort)
+
+  if [[ "$found" -eq 0 ]]; then
+    rm -f "$tmp"
+    echo "No urgency-ranked projects found under: $base"
+    return
+  fi
+
+  echo "Project Urgency Ranking (1 highest -> 5 lowest)"
+  printf '%-4s %-4s %-28s  %-19s  %s\n' "Rank" "Lvl" "Project" "Updated" "Reason"
+  local rank=1
+  sort -n -k1,1 -k2,2r "$tmp" | while IFS=$'\t' read -r urg updated name dir reason; do
+    badge="$(urgency_badge "$urg")"
+    printf '%-4s %-4s %-28s  %-19s  %s\n' "$rank" "$badge" "$name" "${updated:0:19}" "$reason"
+    rank=$((rank + 1))
+  done
+  rm -f "$tmp"
+}
+
+cmd_session_end() {
+  local dir
+  dir="$(resolve_project_dir "${1:-.}")"
+  mkdir -p "$dir/artifacts"
+
+  local stamp
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  local iso
+  iso="$(date +%Y-%m-%dT%H:%M:%S%z)"
+  local report="$dir/artifacts/session-end-$stamp.md"
+
+  local completed="(none noted)"
+  local blockers="(none noted)"
+  local next_action="(none noted)"
+  local urgency_file current_urgency urgency_note reason_note
+  urgency_file="$(urgency_file_path "$dir")"
+  urgency_note="(not set)"
+  reason_note=""
+  if [[ -f "$urgency_file" ]]; then
+    current_urgency="$(read_urgency_value "$urgency_file")"
+    [[ -n "$current_urgency" ]] || current_urgency=""
+    if [[ -n "$current_urgency" ]]; then
+      urgency_note="$current_urgency"
+      reason_note="$(read_urgency_reason "$urgency_file")"
+    fi
+  else
+    current_urgency=""
+  fi
+
+  if [[ -t 0 ]]; then
+    echo "Session End: quick wrap-up (press Enter to skip any prompt)"
+    read -r -p "Completed this session: " completed
+    read -r -p "Blockers/risks: " blockers
+    read -r -p "First next action: " next_action
+    local urg_input=""
+    if [[ -n "$current_urgency" ]]; then
+      read -r -p "Update urgency? [Enter=keep,1-5] (current: $current_urgency): " urg_input
+    else
+      read -r -p "Set urgency now [1-5] [3]: " urg_input
+    fi
+    if [[ -z "$urg_input" && -z "$current_urgency" ]]; then
+      urg_input="3"
+    fi
+    if [[ -n "$urg_input" ]]; then
+      if [[ "$urg_input" =~ ^[1-5]$ ]]; then
+        local urg_reason=""
+        if [[ "$urg_input" -le 2 ]]; then
+          read -r -p "Why this urgency? (optional): " urg_reason
+        fi
+        write_urgency_file "$urgency_file" "$urg_input" "$urg_reason"
+        urgency_note="$urg_input"
+        reason_note="$urg_reason"
+      else
+        echo "Invalid urgency '$urg_input' (ignored; expected 1-5)."
+      fi
+    fi
+    [[ -n "${completed:-}" ]] || completed="(none noted)"
+    [[ -n "${blockers:-}" ]] || blockers="(none noted)"
+    [[ -n "${next_action:-}" ]] || next_action="(none noted)"
+  fi
+
+  local open_tasks="0"
+  if [[ -f "$dir/tasks.md" ]]; then
+    if command -v rg >/dev/null 2>&1; then
+      open_tasks="$(rg -c "^- \\[ \\]" "$dir/tasks.md" || true)"
+    else
+      open_tasks="$(grep -c "^- \\\[ \\\]" "$dir/tasks.md" || true)"
+    fi
+  fi
+
+  local git_status
+  if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git_status="$(git -C "$dir" status --short || true)"
+    [[ -n "$git_status" ]] || git_status="(clean working tree)"
+  else
+    git_status="(not a git repository)"
+  fi
+
+  local recent_files
+  recent_files="$(recent_markdown_updates "$dir" || true)"
+  [[ -n "$recent_files" ]] || recent_files="(no markdown updates in last 24h)"
+
+  cat > "$report" <<EOF
+# Session End Summary
+
+- Timestamp: $iso
+- Project: $dir
+- Open tasks (\`tasks.md\`): $open_tasks
+- Urgency (1-5): $urgency_note
+
+## Completed
+$completed
+
+## Blockers/Risks
+$blockers
+
+## Next Action
+$next_action
+
+## Urgency Reason
+$reason_note
+
+## Git Working Changes
+\`\`\`
+$git_status
+\`\`\`
+
+## Recent Markdown Updates (24h)
+\`\`\`
+$recent_files
+\`\`\`
+EOF
+
+  if [[ -f "$dir/notes.md" ]]; then
+    {
+      echo
+      echo "## Session End $iso"
+      echo "- Completed: $completed"
+      echo "- Blockers: $blockers"
+      echo "- Next action: $next_action"
+      echo "- Summary file: $report"
+    } >> "$dir/notes.md"
+  fi
+
+  if [[ -f "$dir/NOW.md" ]]; then
+    {
+      echo
+      echo "## Session End $iso"
+      echo "- Next action: $next_action"
+      echo "- Blockers: $blockers"
+    } >> "$dir/NOW.md"
+  fi
+
+  if [[ -f "$dir/tasks.md" && "$next_action" != "(none noted)" ]]; then
+    if ! grep -q "^## Next Session Queue$" "$dir/tasks.md"; then
+      {
+        echo
+        echo "## Next Session Queue"
+      } >> "$dir/tasks.md"
+    fi
+    echo "- [ ] $next_action" >> "$dir/tasks.md"
+  fi
+
+  echo "Session end summary saved: $report"
+  if [[ -f "$dir/notes.md" ]]; then
+    echo "Updated: $dir/notes.md"
+  fi
+  if [[ -f "$dir/NOW.md" ]]; then
+    echo "Updated: $dir/NOW.md"
+  fi
+  if [[ -f "$dir/tasks.md" && "$next_action" != "(none noted)" ]]; then
+    echo "Queued next action in: $dir/tasks.md"
+  fi
+  if [[ -f "$urgency_file" ]]; then
+    echo "Urgency stored in: $urgency_file"
+  fi
+}
+
+cmd_cheatsheet() {
+  local dir
+  dir="$(resolve_project_dir "${1:-.}")"
+  mkdir -p "$dir/artifacts"
+  local out="$dir/artifacts/toolkit-cheatsheet.md"
+  local created
+  created="$(date +%Y-%m-%d)"
+
+  cat > "$out" <<EOF
+# Toolkit Cheat Sheet
+Date: $created
+
+## 1) Start Here (Most Used)
+
+- \`new-work\`: Framework project-capture flow (org/topic prompts).
+- \`new-project\`: Same project flow as \`new-work\`, then opens Codex automatically.
+- \`work-session <prjct name>\`: Open the plain-language CLI session.
+
+## 2) Quick Phrase Prompts (inside \`work-session\`)
+
+Type these exact phrases:
+
+- \`start day\`: show orientation and where to begin.
+- \`show tasks\`: list open tasks only.
+- \`status\`: quick project health check.
+- \`add feedback\`: capture confusion or improvement ideas.
+- \`end session\`: run closeout and offer export.
+- \`cheat sheet\`: regenerate this sheet.
+- \`help\`: show phrase list.
+- \`quit\`: leave the session.
+
+## 3) Daily Commands (when not using phrase mode)
+
+- \`session-end <prjct name>\`: Save end-of-day summary and update notes.
+- \`priority-list\`: Show all urgency-ranked projects (highest first).
+- \`new-stakeholder\`: Prepare and share a one-line intake command.
+- \`toolkit-cheatsheet <prjct name>\`: Recreate this sheet.
+- \`toolkit-value-audit <prjct name>\`: Create/print daily value guide.
+- \`install-check\`: Verify toolkit install is usable.
+
+## 4) Feedback Labels (plain language)
+
+- \`unclear\`: this part was hard to understand.
+- \`unsafe\`: this felt risky or error-prone.
+- \`missing\`: needed step/tool/info is not present.
+- \`idea\`: improvement suggestion.
+EOF
+
+  echo "Cheat sheet saved: $out"
+  if command -v lp >/dev/null 2>&1; then
+    if lp "$out" >/dev/null 2>&1; then
+      echo "Printed: $out"
+    else
+      echo "Print skipped: printer command failed."
+    fi
+  else
+    echo "Print skipped: no 'lp' command found."
+  fi
+}
+
+cmd_value_audit() {
+  local dir
+  dir="$(resolve_project_dir "${1:-.}")"
+  mkdir -p "$dir/artifacts"
+  local out="$dir/artifacts/daily-value-audit.md"
+  local created
+  created="$(date +%Y-%m-%d)"
+
+  cat > "$out" <<EOF
+# Daily Value Audit
+Date: $created
+
+## Fast Daily Loop
+
+1. \`work-session <prjct name>\`
+2. Do one useful task.
+3. Type \`add feedback\` when anything feels unclear.
+4. Type \`end session\` before leaving.
+
+## What You Get Every Day
+
+- Less guesswork about what to do next.
+- Less mental load at end of day.
+- Better project memory without extra effort.
+
+## Principles (Keep Stable)
+
+- One clear next step at all times.
+- Use simple words over technical words.
+- Keep command behavior predictable.
+- Keep notes readable to another person.
+
+## Language Guide
+
+- PM (Project Management): keeping project work planned and moving.
+- CLI (Command Line Interface): typing commands in Terminal.
+- MVP (Minimum Viable Product): the smallest useful first version.
+
+## Weekly Reflection
+
+- Did this toolkit save me time this week?
+- Did I feel less friction starting work?
+- Did I end each session with a clear next action?
+- Which command or phrase still feels confusing?
+EOF
+
+  echo "Daily value audit saved: $out"
+  if command -v lp >/dev/null 2>&1; then
+    if lp "$out" >/dev/null 2>&1; then
+      echo "Printed: $out"
+    else
+      echo "Print skipped: printer command failed."
+    fi
+  else
+    echo "Print skipped: no 'lp' command found."
+  fi
+}
+
 main() {
   local cmd="${1:-help}"
   shift || true
@@ -377,8 +1062,13 @@ main() {
     orient) cmd_orient "$@" ;;
     task) cmd_task "$@" ;;
     status) cmd_status "$@" ;;
+    prompt) cmd_prompt "$@" ;;
     run) cmd_run "$@" ;;
     review) cmd_review "$@" ;;
+    session-end) cmd_session_end "$@" ;;
+    priority-list) cmd_priority_list "$@" ;;
+    cheatsheet) cmd_cheatsheet "$@" ;;
+    value-audit) cmd_value_audit "$@" ;;
     doctor) cmd_doctor "$@" ;;
     export) cmd_export "$@" ;;
     help|-h|--help) usage ;;

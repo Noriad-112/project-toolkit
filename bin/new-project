@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FRAMEWORK_NEW_WORK="$HOME/tools/scripts/new_work_project.sh"
+INTAKE_FILE_NAME="project-intake.md"
+
+stakekit_cmd() {
+  if [[ -x "$SCRIPT_DIR/stakekit" ]]; then
+    echo "$SCRIPT_DIR/stakekit"
+    return
+  fi
+  if command -v stakekit >/dev/null 2>&1; then
+    echo "stakekit"
+    return
+  fi
+  echo "$SCRIPT_DIR/stakekit"
+}
+
+resolve_target() {
+  local input="$1"
+  if [[ "$input" == */* || "$input" == .* || "$input" == ~* ]]; then
+    echo "$input"
+    return
+  fi
+  echo "$HOME/work/$input"
+}
+
+run_init() {
+  local target="$1"
+  local cmd
+  cmd="$(stakekit_cmd)"
+  "$cmd" init --profile manager "$target"
+}
+
+intake_file_path() {
+  local dir="$1"
+  echo "$dir/artifacts/$INTAKE_FILE_NAME"
+}
+
+capture_project_intake() {
+  local dir="$1"
+  [[ -t 0 ]] || return 0
+  local yn=""
+  local goal=""
+  local stakeholders=""
+  local in_scope=""
+  local out_scope=""
+  local success=""
+  local constraints=""
+  local first_action=""
+  local intake_file=""
+  local today=""
+
+  read -r -p "Run quick intake now (goal/scope/stakeholders)? [Y/n]: " yn
+  case "${yn:-Y}" in
+    n|N|no|NO) return 0 ;;
+  esac
+
+  read -r -p "Primary goal (one sentence): " goal
+  read -r -p "Primary stakeholder(s): " stakeholders
+  read -r -p "In scope now: " in_scope
+  read -r -p "Out of scope for now: " out_scope
+  read -r -p "Success looks like (include timeframe if known): " success
+  read -r -p "Known constraints/risks: " constraints
+  read -r -p "First concrete next action: " first_action
+
+  mkdir -p "$dir/artifacts"
+  intake_file="$(intake_file_path "$dir")"
+  today="$(date +%F)"
+
+  cat > "$intake_file" <<EOF
+# Project Intake
+Date: $today
+
+- Goal: ${goal:-TBD}
+- Stakeholders: ${stakeholders:-TBD}
+- In scope: ${in_scope:-TBD}
+- Out of scope: ${out_scope:-TBD}
+- Success criteria: ${success:-TBD}
+- Constraints/Risks: ${constraints:-TBD}
+- First next action: ${first_action:-TBD}
+EOF
+
+  if [[ -f "$dir/notes.md" ]]; then
+    cat >> "$dir/notes.md" <<EOF
+
+## Intake Snapshot ($today)
+- Goal: ${goal:-TBD}
+- Stakeholders: ${stakeholders:-TBD}
+- In scope: ${in_scope:-TBD}
+- Out of scope: ${out_scope:-TBD}
+- Success criteria: ${success:-TBD}
+- Constraints/Risks: ${constraints:-TBD}
+- First next action: ${first_action:-TBD}
+EOF
+  fi
+
+  if [[ -n "${first_action:-}" && -f "$dir/tasks.md" ]]; then
+    if ! rg -Fq "$first_action" "$dir/tasks.md"; then
+      cat >> "$dir/tasks.md" <<EOF
+
+## Intake Next Action
+- [ ] $first_action
+EOF
+    fi
+  fi
+
+  echo "Saved intake context: $intake_file"
+}
+
+build_prompt_with_intake() {
+  local dir="$1"
+  local base_prompt="$2"
+  local intake_file=""
+  intake_file="$(intake_file_path "$dir")"
+  if [[ -f "$intake_file" ]]; then
+    local intake_text=""
+    intake_text="$(sed -n '1,120p' "$intake_file")"
+    cat <<EOF
+$base_prompt
+
+Use this intake context captured before launch:
+$intake_text
+
+Before proposing actions, reconcile README.md, notes.md, tasks.md, and decisions.md with this intake.
+EOF
+    return
+  fi
+  printf '%s\n' "$base_prompt"
+}
+
+launch_codex_for_project() {
+  local dir="$1"
+  local base_prompt="$2"
+  local agent_cmd=""
+  if [[ -x "$SCRIPT_DIR/stakekit-agent" ]]; then
+    agent_cmd="$SCRIPT_DIR/stakekit-agent"
+  elif command -v stakekit-agent >/dev/null 2>&1; then
+    agent_cmd="stakekit-agent"
+  else
+    return 1
+  fi
+  local full_prompt=""
+  full_prompt="$(build_prompt_with_intake "$dir" "$base_prompt")"
+  exec "$agent_cmd" open "$dir" "$full_prompt"
+}
+
+launch_assistant_for_project() {
+  local dir="$1"
+  local base_prompt="$2"
+  launch_codex_for_project "$dir" "$base_prompt"
+}
+
+write_urgency_file() {
+  local dir="$1"
+  local urgency="$2"
+  local reason="${3:-}"
+  {
+    echo "urgency=$urgency"
+    echo "updated_at=$(date -Iseconds)"
+    echo "reason=$reason"
+  } > "$dir/.stakekit-urgency"
+}
+
+prompt_start_urgency() {
+  local dir="$1"
+  [[ -t 0 ]] || return 0
+  local urgency=""
+  local reason=""
+  while true; do
+    read -r -p "Urgency now [1-5] (1=critical, 5=low) [3]: " urgency
+    urgency="${urgency:-3}"
+    if [[ "$urgency" =~ ^[1-5]$ ]]; then
+      break
+    fi
+    echo "Please enter 1, 2, 3, 4, or 5."
+  done
+  if [[ "$urgency" -le 2 ]]; then
+    read -r -p "Why this urgency? (optional): " reason
+  fi
+  write_urgency_file "$dir" "$urgency" "$reason"
+}
+
+# Positional project target mode:
+# - new-project <prjct name|path>
+# - new-work <prjct name|path> (via NEW_PROJECT_SKIP_CODEX)
+if [[ "${1:-}" == "--intake-only" ]]; then
+  [[ $# -ge 2 ]] || { echo "Usage: new-project --intake-only <project-dir>" >&2; exit 1; }
+  capture_project_intake "$2"
+  exit 0
+fi
+
+if [[ $# -gt 0 && "${1#-}" == "$1" ]]; then
+  target="$(resolve_target "$1")"
+  run_init "$target"
+  capture_project_intake "$target"
+  prompt_start_urgency "$target"
+  if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" == "1" ]]; then
+    exit 0
+  fi
+  launch_assistant_for_project "$target" "Orient this new project and propose the first 3 concrete actions."
+  echo "Project created at: $target"
+  echo "No supported assistant launched; run work-session \"$target\" to continue."
+  exit 0
+fi
+
+if [[ -x "$FRAMEWORK_NEW_WORK" ]]; then
+  # Mirror framework's new-work flow, then apply toolkit-specific urgency/codex behavior.
+  if [[ "${NEW_PROJECT_SKIP_CODEX:-0}" == "1" ]]; then
+    :
+  else
+    :
+  fi
+  tmp_out="$(mktemp)"
+  "$FRAMEWORK_NEW_WORK" --no-launch "$@" | tee "$tmp_out"
+  if command -v rg >/dev/null 2>&1; then
+    created_dir="$(rg '^Created: ' "$tmp_out" | sed 's/^Created: //' | tail -n1 || true)"
+  else
+    created_dir="$(grep '^Created: ' "$tmp_out" | sed 's/^Created: //' | tail -n1 || true)"
+  fi
+  rm -f "$tmp_out"
+  [[ -n "$created_dir" && -d "$created_dir" ]] || { echo "Could not detect created project directory." >&2; exit 1; }
+  capture_project_intake "$created_dir"
+  prompt_start_urgency "$created_dir"
+  if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" == "1" ]]; then
+    exit 0
+  fi
+  if command -v stakekit-agent >/dev/null 2>&1 || [[ -x "$SCRIPT_DIR/stakekit-agent" ]]; then
+    prompt_file="$HOME/tools/templates/new-work-intake-prompt.md"
+    if [[ -f "$prompt_file" ]]; then
+      prompt_text="$(cat "$prompt_file")"
+    else
+      prompt_text="Start by asking the minimum critical intake questions for this new work project. Then propose and apply minimal updates to README.md, notes.md, tasks.md, and decisions.md inside this folder only."
+    fi
+    launch_assistant_for_project "$created_dir" "$prompt_text"
+  fi
+  echo "No supported assistant launched; project created at: $created_dir"
+  exit 0
+fi
+
+# Toolkit fallback when framework helper is unavailable.
+if [[ $# -gt 0 ]]; then
+  target="$(resolve_target "$1")"
+else
+  [[ -t 0 ]] || { echo "Usage: new-project <prjct name|path>" >&2; exit 1; }
+  read -r -p "Project name (example: testkit-1): " project_name
+  [[ -n "${project_name:-}" ]] || { echo "Project name is required."; exit 1; }
+  target="$HOME/work/$project_name"
+fi
+
+run_init "$target"
+capture_project_intake "$target"
+prompt_start_urgency "$target"
+
+if [[ "${NEW_PROJECT_SKIP_ASSISTANT:-${NEW_PROJECT_SKIP_CODEX:-0}}" != "1" ]]; then
+  launch_assistant_for_project "$target" "Orient this new project and propose the first 3 concrete actions."
+fi
+
+echo "Project created at: $target"
+echo "No supported assistant launched; run work-session \"$target\" to continue."

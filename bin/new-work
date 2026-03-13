@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FRAMEWORK_NEW_WORK="$HOME/tools/scripts/new_work_project.sh"
+INTAKE_PROMPT_FILE="$HOME/tools/templates/new-work-intake-prompt.md"
+INTAKE_FILE_NAME="project-intake.md"
+
+run_new_project() {
+  if [[ -x "$SCRIPT_DIR/new-project" ]]; then
+    NEW_PROJECT_SKIP_ASSISTANT=1 exec "$SCRIPT_DIR/new-project" "$@"
+  fi
+  if command -v new-project >/dev/null 2>&1; then
+    NEW_PROJECT_SKIP_ASSISTANT=1 exec new-project "$@"
+  fi
+  echo "new-project command not found." >&2
+  exit 1
+}
+
+contains_arg() {
+  local needle="$1"
+  shift
+  local a
+  for a in "$@"; do
+    [[ "$a" == "$needle" ]] && return 0
+  done
+  return 1
+}
+
+intake_file_path() {
+  local dir="$1"
+  echo "$dir/artifacts/$INTAKE_FILE_NAME"
+}
+
+run_intake_only() {
+  local dir="$1"
+  if [[ -x "$SCRIPT_DIR/new-project" ]]; then
+    "$SCRIPT_DIR/new-project" --intake-only "$dir"
+    return 0
+  fi
+  if command -v new-project >/dev/null 2>&1; then
+    new-project --intake-only "$dir"
+    return 0
+  fi
+  return 1
+}
+
+build_prompt_with_intake() {
+  local dir="$1"
+  local base_prompt="$2"
+  local intake_file=""
+  intake_file="$(intake_file_path "$dir")"
+  if [[ -f "$intake_file" ]]; then
+    local intake_text=""
+    intake_text="$(sed -n '1,120p' "$intake_file")"
+    cat <<EOF
+$base_prompt
+
+Use this intake context captured before launch:
+$intake_text
+
+Before proposing actions, reconcile README.md, notes.md, tasks.md, and decisions.md with this intake.
+EOF
+    return
+  fi
+  printf '%s\n' "$base_prompt"
+}
+
+extract_created_dir() {
+  local file="$1"
+  if command -v rg >/dev/null 2>&1; then
+    rg '^Created: ' "$file" | sed 's/^Created: //' | tail -n1 || true
+    return
+  fi
+  grep '^Created: ' "$file" | sed 's/^Created: //' | tail -n1 || true
+}
+
+# Positional target mode: new-work <prjct name|path>
+if [[ $# -gt 0 && "${1#-}" == "$1" ]]; then
+  run_new_project "$@"
+fi
+
+# No-arg / flag mode: prefer framework capture flow.
+if [[ -x "$FRAMEWORK_NEW_WORK" ]]; then
+  # Preserve explicit framework behavior if user passed a launch mode flag.
+  if contains_arg "--codex" "$@" || contains_arg "--launch-codex" "$@"; then
+    exec "$FRAMEWORK_NEW_WORK" "$@"
+  fi
+
+  tmp_out="$(mktemp)"
+  "$FRAMEWORK_NEW_WORK" --no-launch "$@" | tee "$tmp_out"
+  created_dir="$(extract_created_dir "$tmp_out")"
+  rm -f "$tmp_out"
+
+  if [[ -n "$created_dir" && -d "$created_dir" && -t 0 ]]; then
+    run_intake_only "$created_dir" || true
+    read -r -p "Open assistant now? [Y/n]: " yn
+    case "${yn:-Y}" in
+      y|Y|yes|YES)
+        if [[ -x "$SCRIPT_DIR/stakekit-agent" ]] || command -v stakekit-agent >/dev/null 2>&1; then
+          if [[ -f "$INTAKE_PROMPT_FILE" ]]; then
+            prompt_text="$(cat "$INTAKE_PROMPT_FILE")"
+          else
+            prompt_text="Start by asking the minimum critical intake questions for this new work project. Then propose and apply minimal updates to README.md, notes.md, tasks.md, and decisions.md inside this folder only."
+          fi
+          full_prompt="$(build_prompt_with_intake "$created_dir" "$prompt_text")"
+          if [[ -x "$SCRIPT_DIR/stakekit-agent" ]]; then
+            exec "$SCRIPT_DIR/stakekit-agent" open "$created_dir" "$full_prompt"
+          fi
+          exec stakekit-agent open "$created_dir" "$full_prompt"
+        fi
+        echo "No supported assistant launcher found; run manually when available."
+        ;;
+      *)
+        ;;
+    esac
+  fi
+  exit 0
+fi
+
+# Toolkit fallback: same creation flow as new-project, without forced Codex launch.
+run_new_project "$@"

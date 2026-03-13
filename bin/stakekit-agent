@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEFAULT_PROMPT="Orient this project. Read README.md, tasks.md, decisions.md, and notes.md first, then propose the first 3 concrete actions."
+
+usage() {
+  cat <<'USAGE'
+stakekit-agent - Launch the preferred assistant for a project
+
+Usage:
+  stakekit-agent status
+  stakekit-agent open <project-dir> [prompt...]
+
+Environment:
+  STAKEKIT_AGENT            auto|claude|codex|none (default: auto)
+  STAKEKIT_CLAUDE_OPEN_CMD  Optional shell command template for Claude launch.
+                            It receives STAKEKIT_PROJECT_DIR and STAKEKIT_PROMPT in env.
+USAGE
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+detect_agent() {
+  case "${STAKEKIT_AGENT:-auto}" in
+    auto)
+      if command -v claude >/dev/null 2>&1; then
+        echo "claude"
+        return
+      fi
+      if command -v claude-code >/dev/null 2>&1; then
+        echo "claude"
+        return
+      fi
+      if command -v codex >/dev/null 2>&1; then
+        echo "codex"
+        return
+      fi
+      echo "none"
+      ;;
+    claude|codex|none)
+      echo "${STAKEKIT_AGENT}"
+      ;;
+    *)
+      die "Unsupported STAKEKIT_AGENT='${STAKEKIT_AGENT}'"
+      ;;
+  esac
+}
+
+claude_bin() {
+  if command -v claude >/dev/null 2>&1; then
+    echo "claude"
+    return
+  fi
+  if command -v claude-code >/dev/null 2>&1; then
+    echo "claude-code"
+    return
+  fi
+  return 1
+}
+
+launch_claude() {
+  local dir="$1"
+  local prompt="$2"
+
+  export STAKEKIT_PROJECT_DIR="$dir"
+  export STAKEKIT_PROMPT="$prompt"
+
+  if [[ -n "${STAKEKIT_CLAUDE_OPEN_CMD:-}" ]]; then
+    exec /bin/sh -lc "$STAKEKIT_CLAUDE_OPEN_CMD"
+  fi
+
+  local bin
+  bin="$(claude_bin)" || die "Claude CLI not found. Set STAKEKIT_AGENT=codex or install Claude Code."
+
+  local help_text=""
+  help_text="$("$bin" --help 2>&1 || true)"
+
+  if printf '%s' "$help_text" | grep -q -- '--cwd'; then
+    exec "$bin" --cwd "$dir" "$prompt"
+  fi
+  if printf '%s' "$help_text" | grep -Eq '(^|[[:space:]])-C([,[:space:]]|$)'; then
+    exec "$bin" -C "$dir" "$prompt"
+  fi
+
+  die "Claude CLI found, but cwd launch syntax is unknown. Set STAKEKIT_CLAUDE_OPEN_CMD."
+}
+
+launch_codex() {
+  local dir="$1"
+  local prompt="$2"
+  command -v codex >/dev/null 2>&1 || die "codex command not found"
+  exec codex -C "$dir" "$prompt"
+}
+
+cmd_status() {
+  local agent
+  agent="$(detect_agent)"
+  echo "Preferred agent: $agent"
+  case "$agent" in
+    claude)
+      if [[ -n "${STAKEKIT_CLAUDE_OPEN_CMD:-}" ]]; then
+        echo "Claude launch: custom STAKEKIT_CLAUDE_OPEN_CMD"
+      else
+        echo "Claude launch: auto-detect from CLI help"
+      fi
+      ;;
+    codex)
+      echo "Codex launch: codex -C <dir> <prompt>"
+      ;;
+    none)
+      echo "No supported assistant CLI detected."
+      ;;
+  esac
+}
+
+cmd_open() {
+  local dir="${1:-}"
+  shift || true
+  [[ -n "$dir" ]] || die "open requires <project-dir>"
+  [[ -d "$dir" ]] || die "Project directory not found: $dir"
+
+  local prompt="$DEFAULT_PROMPT"
+  if [[ $# -gt 0 ]]; then
+    prompt="$*"
+  fi
+
+  case "$(detect_agent)" in
+    claude) launch_claude "$dir" "$prompt" ;;
+    codex) launch_codex "$dir" "$prompt" ;;
+    none) die "No supported assistant CLI detected. Use stakekit app/status/review/export without an assistant." ;;
+  esac
+}
+
+case "${1:-}" in
+  status)
+    cmd_status
+    ;;
+  open)
+    shift
+    cmd_open "$@"
+    ;;
+  -h|--help|help|"")
+    usage
+    ;;
+  *)
+    die "Unknown command: $1"
+    ;;
+esac

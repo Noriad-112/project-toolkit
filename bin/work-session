@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# work-session
+# Default: interactive startup menu (no automatic Codex launch).
+# Keeps prior useful behavior for selecting project/session mode.
+
+assistant_cmd() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -x "$script_dir/stakekit-agent" ]]; then
+    echo "$script_dir/stakekit-agent"
+    return
+  fi
+  if command -v stakekit-agent >/dev/null 2>&1; then
+    echo "stakekit-agent"
+    return
+  fi
+  return 1
+}
+
+assistant_prompt() {
+  cat <<'TXT'
+Read the project markdown files first, especially README.md, tasks.md, decisions.md, and notes.md. Then produce a concise operational brief and propose the next 3 concrete actions.
+TXT
+}
+
+recent_projects() {
+  local work_root="$HOME/work"
+  [[ -d "$work_root" ]] || return 0
+
+  local stat_cmd=()
+  if stat -c '%Y' "$work_root" >/dev/null 2>&1; then
+    stat_cmd=(stat -c '%Y|%y|%n')
+  else
+    stat_cmd=(stat -f '%m|%Sm|%N' -t '%Y-%m-%d %H:%M')
+  fi
+
+  local lines=()
+  local dir info epoch pretty path name
+  for dir in "$work_root"/*; do
+    [[ -d "$dir" ]] || continue
+    name="$(basename "$dir")"
+    case "$name" in
+      _sandbox|_inbox) continue ;;
+    esac
+    info="$("${stat_cmd[@]}" "$dir" 2>/dev/null)" || continue
+    epoch="${info%%|*}"
+    pretty="${info#*|}"
+    path="${pretty##*|}"
+    pretty="${pretty%|*}"
+    lines+=("$epoch|$pretty|$path|$name")
+  done
+
+  [[ "${#lines[@]}" -gt 0 ]] || return 0
+  printf '%s\n' "${lines[@]}" | sort -t '|' -k1,1nr
+}
+
+latest_project_dir() {
+  recent_projects | head -n 1 | cut -d'|' -f3
+}
+
+pick_project_dir() {
+  local rows=()
+  local row
+  while IFS= read -r row; do
+    rows+=("$row")
+  done < <(recent_projects | head -n 20)
+
+  if [[ "${#rows[@]}" -eq 0 ]]; then
+    echo "No work projects found in $HOME/work" >&2
+    exit 1
+  fi
+
+  echo "Recent projects:"
+  local i=1 ts name
+  for row in "${rows[@]}"; do
+    ts="$(printf '%s' "$row" | cut -d'|' -f2)"
+    name="$(printf '%s' "$row" | cut -d'|' -f4)"
+    printf ' %2d) %s  %s\n' "$i" "$ts" "$name"
+    i=$((i + 1))
+  done
+
+  local picked=""
+  read -r -p "Pick number: " picked
+  if ! [[ "$picked" =~ ^[0-9]+$ ]] || [[ "$picked" -lt 1 ]] || [[ "$picked" -gt "${#rows[@]}" ]]; then
+    echo "Invalid selection: $picked" >&2
+    exit 1
+  fi
+
+  printf '%s\n' "${rows[$((picked - 1))]}" | cut -d'|' -f3
+}
+
+open_project_in_assistant() {
+  local dir="$1"
+  local cmd
+  cmd="$(assistant_cmd)" || {
+    echo "No assistant launcher found. Install stakekit-agent with the toolkit." >&2
+    exit 1
+  }
+  exec "$cmd" open "$dir" "$(assistant_prompt)"
+}
+
+show_status() {
+  find_access_yaml() {
+    local dir="$PWD"
+    while [ "$dir" != "/" ]; do
+      if [ -f "$dir/sharing/ACCESS.yaml" ]; then
+        printf '%s' "$dir/sharing/ACCESS.yaml"
+        return 0
+      fi
+      dir=$(dirname "$dir")
+    done
+    return 1
+  }
+
+  read_yaml_scalar() {
+    local file="$1"
+    local key="$2"
+    awk -F': ' -v k="$key" '$1==k {print $2; exit}' "$file" | sed -E 's/^"//; s/"$//'
+  }
+
+  echo "Work Session"
+  echo "Date/Time: $(date)"
+  echo "User: $(whoami)"
+  echo "Host: $(hostname)"
+  echo "Dir: $(pwd)"
+
+  sharing_line="Sharing: (unset)"
+  classification_line=""
+  if access_file=$(find_access_yaml); then
+    sharing_mode=$(read_yaml_scalar "$access_file" "sharing_mode")
+    data_classification=$(read_yaml_scalar "$access_file" "data_classification")
+    if [ -n "${sharing_mode:-}" ]; then
+      sharing_line="Sharing: ${sharing_mode}"
+      if [ -n "${data_classification:-}" ]; then
+        classification_line="Data classification: ${data_classification}"
+      fi
+    fi
+  fi
+
+  echo "$sharing_line"
+  if [ -n "$classification_line" ]; then
+    echo "$classification_line"
+  fi
+  echo
+
+  echo "Guard rails"
+  echo "- Work: ~/work (graduates or dies)"
+  echo "- Code: ~/dev"
+  echo "- Admin canonical: Mac mini orgs/<org>/..."
+  echo "- Sync: sync-work (dry-run first)"
+  echo
+}
+
+run_menu() {
+  local agent_label="assistant"
+  if cmd="$(assistant_cmd 2>/dev/null)" && [[ -n "$cmd" ]]; then
+    if "$cmd" status 2>/dev/null | grep -q '^Preferred agent: claude$'; then
+      agent_label="Claude"
+    elif "$cmd" status 2>/dev/null | grep -q '^Preferred agent: codex$'; then
+      agent_label="Codex"
+    fi
+  fi
+
+  echo "Session options"
+  echo "  1) Pick project in $agent_label"
+  echo "  2) Status only"
+  echo "  3) Latest project brief"
+  echo "  4) Pick project brief"
+  echo "  5) Latest project in $agent_label"
+  echo "  q) Quit"
+  echo
+
+  read -r -p "Choose option: " choice
+  case "$choice" in
+    1) open_project_in_assistant "$(pick_project_dir)" ;;
+    2) show_status; exit 0 ;;
+    3) exec "$HOME/tools/scripts/project_brief.sh" --latest ;;
+    4) exec "$HOME/tools/scripts/project_brief.sh" --pick ;;
+    5)
+      latest_dir="$(latest_project_dir)"
+      [[ -n "$latest_dir" ]] || { echo "No work projects found in $HOME/work" >&2; exit 1; }
+      open_project_in_assistant "$latest_dir"
+      ;;
+    q|Q) exit 0 ;;
+    *)
+      echo "Invalid choice: $choice" >&2
+      exit 1
+      ;;
+  esac
+}
+
+cmd="${1:-menu}"
+
+case "$cmd" in
+  menu)
+    show_status
+    run_menu
+    ;;
+  status)
+    show_status
+    ;;
+  latest)
+    shift || true
+    exec "$HOME/tools/scripts/project_brief.sh" --latest "$@"
+    ;;
+  pick)
+    shift || true
+    exec "$HOME/tools/scripts/project_brief.sh" --pick "$@"
+    ;;
+  assistant-latest)
+    shift || true
+    latest_dir="$(latest_project_dir)"
+    [[ -n "$latest_dir" ]] || { echo "No work projects found in $HOME/work" >&2; exit 1; }
+    open_project_in_assistant "$latest_dir"
+    ;;
+  assistant-pick)
+    shift || true
+    open_project_in_assistant "$(pick_project_dir)"
+    ;;
+  assistant-status)
+    shift || true
+    cmd="$(assistant_cmd)" || { echo "stakekit-agent not found." >&2; exit 1; }
+    exec "$cmd" status "$@"
+    ;;
+  codex-latest)
+    shift || true
+    latest_dir="$(latest_project_dir)"
+    [[ -n "$latest_dir" ]] || { echo "No work projects found in $HOME/work" >&2; exit 1; }
+    STAKEKIT_AGENT=codex open_project_in_assistant "$latest_dir"
+    ;;
+  codex-pick)
+    shift || true
+    STAKEKIT_AGENT=codex open_project_in_assistant "$(pick_project_dir)"
+    ;;
+  *)
+    # explicit project folder, no codex by default
+    exec "$HOME/tools/scripts/project_brief.sh" "$cmd" "${@:2}"
+    ;;
+esac

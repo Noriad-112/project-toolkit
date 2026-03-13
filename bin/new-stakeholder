@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_script_path() {
+  local src="${BASH_SOURCE[0]}"
+  while [[ -L "$src" ]]; do
+    local dir
+    dir="$(cd "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" == /* ]] || src="$dir/$src"
+  done
+  local dir
+  dir="$(cd "$(dirname "$src")" && pwd)"
+  printf '%s/%s\n' "$dir" "$(basename "$src")"
+}
+
+SCRIPT_PATH="$(resolve_script_path)"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+if [[ -d "$SCRIPT_DIR/templates" ]]; then
+  ROOT_DIR="$SCRIPT_DIR"
+else
+  ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
+BASE_DIR="$ROOT_DIR/artifacts/stakeholders"
+COPY_MODE=1
+
+usage() {
+  cat <<'USAGE'
+new-stakeholder - Prepare and log stakeholder system info intake
+
+Usage:
+  new-stakeholder [--no-copy]
+  new-stakeholder [--no-copy] init <stakeholder-id>
+  new-stakeholder capture <stakeholder-id>
+  new-stakeholder import <stakeholder-id> <source-file>
+  new-stakeholder show <stakeholder-id>
+  new-stakeholder help
+
+Options:
+  --no-copy  Do not copy generated one-line stakeholder command to clipboard.
+
+Commands:
+  (no args) Prompt for stakeholder-id and run guided init.
+  init     Create stakeholder intake folder and print chat-ready Step 0 prompt.
+  capture  Read pasted terminal output from stdin and store to system-info file.
+  import   Copy an existing file into stakeholder intake folder.
+  show     Print latest captured system-info file path and preview.
+USAGE
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+validate_id() {
+  local id="$1"
+  [[ "$id" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "Invalid stakeholder-id '$id' (use lowercase letters, numbers, ., _, -)"
+}
+
+stakeholder_dir() {
+  local id="$1"
+  echo "$BASE_DIR/$id"
+}
+
+copy_file_to_clipboard() {
+  local src="$1"
+  if command -v pbcopy >/dev/null 2>&1; then
+    pbcopy < "$src" 2>/dev/null
+    return 0
+  fi
+  if command -v wl-copy >/dev/null 2>&1; then
+    wl-copy < "$src" 2>/dev/null
+    return 0
+  fi
+  if command -v xclip >/dev/null 2>&1; then
+    xclip -selection clipboard < "$src" 2>/dev/null
+    return 0
+  fi
+  if command -v xsel >/dev/null 2>&1; then
+    xsel --clipboard --input < "$src" 2>/dev/null
+    return 0
+  fi
+  return 1
+}
+
+capture_cmd() {
+  cat <<'CMD'
+/bin/zsh -c 'mkdir -p "$HOME/Desktop/testkit-1"; { echo "=== timestamp ==="; date; echo; echo "=== hostname ==="; scutil --get LocalHostName 2>/dev/null || hostname; echo; echo "=== macOS version ==="; sw_vers; echo; echo "=== hardware ==="; system_profiler SPHardwareDataType; echo; echo "=== shell ==="; echo "$SHELL"; echo; echo "=== PATH ==="; echo "$PATH"; echo; echo "=== bash version ==="; bash --version | head -n 1; echo; echo "=== zsh version ==="; zsh --version; echo; echo "=== disk (home) ==="; df -h ~; } | tee "$HOME/Desktop/testkit-1/system-info.txt" | pbcopy; echo; echo "Saved: $HOME/Desktop/testkit-1/system-info.txt"; echo "Copied to clipboard. Paste the output back now."'
+CMD
+}
+
+chat_prompt_text() {
+  cat <<'TXT'
+Please do this exactly once in Terminal:
+
+1) Copy and paste the single command below.
+2) Press Enter and wait for it to complete.
+3) Paste the output back to me.
+4) Do not run any output lines as commands.
+5) Do not run `chsh` for this test.
+TXT
+}
+
+cmd_init() {
+  local id="${1:-}"
+  [[ -n "$id" ]] || die "init requires <stakeholder-id>"
+  validate_id "$id"
+
+  local dir
+  dir="$(stakeholder_dir "$id")"
+  mkdir -p "$dir"
+
+  local cmd_file="$dir/step0-command.txt"
+  local msg_file="$dir/chat-message.txt"
+
+  capture_cmd > "$cmd_file"
+  {
+    chat_prompt_text
+    echo
+    cat "$cmd_file"
+  } > "$msg_file"
+
+  echo "Stakeholder intake initialized: $dir"
+  echo "Send this message file in chat:"
+  echo "  $msg_file"
+  echo "Or send only the one-line command from:"
+  echo "  $cmd_file"
+  echo
+  echo "--- one-line command (copy/paste to stakeholder) ---"
+  cat "$cmd_file"
+  echo
+  if [[ "$COPY_MODE" -eq 1 ]]; then
+    if copy_file_to_clipboard "$cmd_file"; then
+      echo "Clipboard: copied one-line command."
+    else
+      echo "Clipboard: not copied (no clipboard tool available)." >&2
+    fi
+    echo
+  fi
+  echo "--- chat message preview ---"
+  cat "$msg_file"
+}
+
+cmd_guided_init() {
+  local id=""
+  echo "Guided init: create stakeholder intake and print a shareable command."
+  while true; do
+    read -r -p "Stakeholder ID (lowercase letters, numbers, ., _, -): " id
+    [[ -n "$id" ]] || {
+      echo "Stakeholder ID is required."
+      continue
+    }
+    if [[ "$id" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+      break
+    fi
+    echo "Invalid stakeholder ID: '$id'"
+  done
+  cmd_init "$id"
+}
+
+latest_info_file() {
+  local dir="$1"
+  ls -1t "$dir"/system-info*.txt 2>/dev/null | head -n 1 || true
+}
+
+cmd_capture() {
+  local id="${1:-}"
+  [[ -n "$id" ]] || die "capture requires <stakeholder-id>"
+  validate_id "$id"
+
+  local dir
+  dir="$(stakeholder_dir "$id")"
+  mkdir -p "$dir"
+
+  local out="$dir/system-info-$(date +%Y%m%d-%H%M%S).txt"
+  cat > "$out"
+
+  if [[ ! -s "$out" ]]; then
+    rm -f "$out"
+    die "No input captured. Pipe or paste content to stdin."
+  fi
+
+  cp "$out" "$dir/system-info.txt"
+  echo "Captured: $out"
+  echo "Current alias: $dir/system-info.txt"
+}
+
+cmd_import() {
+  local id="${1:-}"
+  local src="${2:-}"
+  [[ -n "$id" && -n "$src" ]] || die "import requires <stakeholder-id> <source-file>"
+  validate_id "$id"
+  [[ -f "$src" ]] || die "Source file not found: $src"
+
+  local dir
+  dir="$(stakeholder_dir "$id")"
+  mkdir -p "$dir"
+
+  local out="$dir/system-info-$(date +%Y%m%d-%H%M%S).txt"
+  cp "$src" "$out"
+  cp "$out" "$dir/system-info.txt"
+
+  echo "Imported: $out"
+  echo "Current alias: $dir/system-info.txt"
+}
+
+cmd_show() {
+  local id="${1:-}"
+  [[ -n "$id" ]] || die "show requires <stakeholder-id>"
+  validate_id "$id"
+
+  local dir
+  dir="$(stakeholder_dir "$id")"
+  [[ -d "$dir" ]] || die "No stakeholder folder yet: $dir"
+
+  local latest
+  latest="$(latest_info_file "$dir")"
+  [[ -n "$latest" ]] || die "No system-info files found in: $dir"
+
+  echo "Latest: $latest"
+  echo
+  sed -n '1,80p' "$latest"
+}
+
+main() {
+  local parsed=()
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --copy) COPY_MODE=1 ;;
+      --no-copy) COPY_MODE=0 ;;
+      *) parsed+=("$arg") ;;
+    esac
+  done
+
+  set -- "${parsed[@]}"
+  local cmd="${1:-}"
+  if [[ -z "$cmd" ]]; then
+    if [[ -t 0 ]]; then
+      cmd_guided_init
+      return
+    fi
+    usage
+    return
+  fi
+  shift
+  case "$cmd" in
+    init) cmd_init "$@" ;;
+    capture) cmd_capture "$@" ;;
+    import) cmd_import "$@" ;;
+    show) cmd_show "$@" ;;
+    help|-h|--help) usage ;;
+    *) die "Unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
